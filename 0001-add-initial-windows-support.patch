@@ -1,0 +1,663 @@
+From 5d8ff55769dc7424d72bea5391a1f181b9196b09 Mon Sep 17 00:00:00 2001
+From: Forgejo Windows Experiment <forgejo-windows@example.invalid>
+Date: Tue, 22 Dec 2026 09:55:29 +0000
+Subject: [PATCH] Add initial Windows build and runtime support
+
+---
+ cmd/web.go                              |   3 +-
+ main_timezones.go                       |  13 ++
+ modules/graceful/manager_unix.go        |   2 +
+ modules/graceful/manager_windows.go     | 190 ++++++++++++++++++++++++
+ modules/graceful/net_unix.go            |   2 +
+ modules/graceful/net_windows.go         |  39 +++++
+ modules/graceful/restart_unix.go        |   2 +
+ modules/log/color_console_other.go      |   2 +
+ modules/log/color_console_windows.go    |  44 ++++++
+ modules/process/graceful_cancel.go      |   2 +
+ modules/process/graceful_cancel_unix.go |   2 +-
+ modules/process/manager_test.go         |   2 +
+ modules/process/manager_unix.go         |   2 +
+ modules/process/manager_windows.go      |  60 ++++++++
+ modules/util/file_unix.go               |   2 +
+ modules/util/file_unix_test.go          |   2 +
+ modules/util/file_windows.go            |  15 ++
+ modules/util/path.go                    |  13 +-
+ routers/private/manager_unix.go         |   2 +
+ routers/private/manager_windows.go      |  27 ++++
+ 20 files changed, 422 insertions(+), 4 deletions(-)
+ create mode 100644 main_timezones.go
+ create mode 100644 modules/graceful/manager_windows.go
+ create mode 100644 modules/graceful/net_windows.go
+ create mode 100644 modules/log/color_console_windows.go
+ create mode 100644 modules/process/manager_windows.go
+ create mode 100644 modules/util/file_windows.go
+ create mode 100644 routers/private/manager_windows.go
+
+diff --git a/cmd/web.go b/cmd/web.go
+index e2f4991..0ec0ec7 100755
+--- a/cmd/web.go
++++ b/cmd/web.go
+@@ -9,7 +9,6 @@ import (
+ 	"net"
+ 	"net/http"
+ 	"os"
+-	"path"
+ 	"path/filepath"
+ 	"strconv"
+ 	"strings"
+@@ -330,7 +329,7 @@ func listen(m http.Handler, handleRedirector bool) error {
+ 		log.Info("LFS server enabled")
+ 	}
+ 
+-	internalListenerFolder := path.Dir(setting.InternalListenerPath)
++	internalListenerFolder := filepath.Dir(setting.InternalListenerPath)
+ 	err := os.MkdirAll(internalListenerFolder, 0o700)
+ 	if err != nil {
+ 		return fmt.Errorf("failed to create directory for INTERNAL_LISTENER_PATH: %w", err)
+diff --git a/main_timezones.go b/main_timezones.go
+new file mode 100644
+index 0000000..a69dcc5
+--- /dev/null
++++ b/main_timezones.go
+@@ -0,0 +1,13 @@
++// Copyright 2025 The Gitea Authors. All rights reserved.
++// SPDX-License-Identifier: MIT
++
++//go:build windows
++
++package main
++
++// Golang has the ability to load OS's timezone data from most UNIX systems (https://github.com/golang/go/blob/master/src/time/zoneinfo_unix.go)
++// Even if the timezone data is missing, users could install the related packages to get it.
++// But on Windows, although `zoneinfo_windows.go` tries to load the timezone data from Windows registry,
++// some users still suffer from the issue that the timezone data is missing.
++// So we import the tzdata package to make sure the timezone data is included in the binary.
++import _ "time/tzdata"
+diff --git a/modules/graceful/manager_unix.go b/modules/graceful/manager_unix.go
+index 837f9ae..a876b59 100755
+--- a/modules/graceful/manager_unix.go
++++ b/modules/graceful/manager_unix.go
+@@ -1,6 +1,8 @@
+ // Copyright 2019 The Gitea Authors. All rights reserved.
+ // SPDX-License-Identifier: MIT
+ 
++//go:build !windows
++
+ package graceful
+ 
+ import (
+diff --git a/modules/graceful/manager_windows.go b/modules/graceful/manager_windows.go
+new file mode 100644
+index 0000000..51c69aa
+--- /dev/null
++++ b/modules/graceful/manager_windows.go
+@@ -0,0 +1,190 @@
++// Copyright 2019 The Gitea Authors. All rights reserved.
++// SPDX-License-Identifier: MIT
++
++// This code is heavily inspired by the archived gofacebook/gracenet/net.go handler
++
++//go:build windows
++
++package graceful
++
++import (
++	"os"
++	"runtime/pprof"
++	"strconv"
++	"time"
++
++	"forgejo.org/modules/log"
++	"forgejo.org/modules/setting"
++
++	"golang.org/x/sys/windows/svc"
++	"golang.org/x/sys/windows/svc/debug"
++)
++
++// WindowsServiceName is the name of the Windows service
++var WindowsServiceName = "forgejo"
++
++const (
++	hammerCode       = 128
++	hammerCmd        = svc.Cmd(hammerCode)
++	acceptHammerCode = svc.Accepted(hammerCode)
++)
++
++func (g *Manager) start() {
++	// Now label this and all goroutines created by this goroutine with the graceful-lifecycle manager
++	pprof.SetGoroutineLabels(g.managerCtx)
++	defer pprof.SetGoroutineLabels(g.ctx)
++
++	if skip, _ := strconv.ParseBool(os.Getenv("SKIP_MINWINSVC")); skip {
++		log.Trace("Skipping SVC check as SKIP_MINWINSVC is set")
++		return
++	}
++
++	// Make SVC process
++	run := svc.Run
++
++	isAnInteractiveSession, err := svc.IsAnInteractiveSession() //nolint:staticcheck // must use IsAnInteractiveSession because IsWindowsService has a different permissions profile
++	if err != nil {
++		log.Error("Unable to ascertain if running as an Windows Service: %v", err)
++		return
++	}
++	if isAnInteractiveSession {
++		log.Trace("Not running a service ... using the debug SVC manager")
++		run = debug.Run
++	}
++	go func() {
++		_ = run(WindowsServiceName, g)
++	}()
++}
++
++// Execute makes Manager implement svc.Handler
++func (g *Manager) Execute(args []string, changes <-chan svc.ChangeRequest, status chan<- svc.Status) (svcSpecificEC bool, exitCode uint32) {
++	if setting.StartupTimeout > 0 {
++		status <- svc.Status{State: svc.StartPending, WaitHint: uint32(setting.StartupTimeout / time.Millisecond)}
++	} else {
++		status <- svc.Status{State: svc.StartPending}
++	}
++
++	log.Trace("Awaiting server start-up")
++	// Now need to wait for everything to start...
++	if !g.awaitServer(setting.StartupTimeout) {
++		log.Trace("... start-up failed ... Stopped")
++		return false, 1
++	}
++
++	log.Trace("Sending Running state to SVC")
++
++	// We need to implement some way of svc.AcceptParamChange/svc.ParamChange
++	status <- svc.Status{
++		State:   svc.Running,
++		Accepts: svc.AcceptStop | svc.AcceptShutdown | acceptHammerCode,
++	}
++
++	log.Trace("Started")
++
++	waitTime := 30 * time.Second
++
++loop:
++	for {
++		select {
++		case <-g.ctx.Done():
++			log.Trace("Shutting down")
++			g.DoGracefulShutdown()
++			waitTime += setting.GracefulHammerTime
++			break loop
++		case <-g.shutdownRequested:
++			log.Trace("Shutting down")
++			waitTime += setting.GracefulHammerTime
++			break loop
++		case change := <-changes:
++			switch change.Cmd {
++			case svc.Interrogate:
++				log.Trace("SVC sent interrogate")
++				status <- change.CurrentStatus
++			case svc.Stop, svc.Shutdown:
++				log.Trace("SVC requested shutdown - shutting down")
++				g.DoGracefulShutdown()
++				waitTime += setting.GracefulHammerTime
++				break loop
++			case hammerCode:
++				log.Trace("SVC requested hammer - shutting down and hammering immediately")
++				g.DoGracefulShutdown()
++				g.DoImmediateHammer()
++				break loop
++			default:
++				log.Debug("Unexpected control request: %v", change.Cmd)
++			}
++		}
++	}
++
++	log.Trace("Sending StopPending state to SVC")
++	status <- svc.Status{
++		State:    svc.StopPending,
++		WaitHint: uint32(waitTime / time.Millisecond),
++	}
++
++hammerLoop:
++	for {
++		select {
++		case change := <-changes:
++			switch change.Cmd {
++			case svc.Interrogate:
++				log.Trace("SVC sent interrogate")
++				status <- change.CurrentStatus
++			case svc.Stop, svc.Shutdown, hammerCmd:
++				log.Trace("SVC requested hammer - hammering immediately")
++				g.DoImmediateHammer()
++				break hammerLoop
++			default:
++				log.Debug("Unexpected control request: %v", change.Cmd)
++			}
++		case <-g.hammerCtx.Done():
++			break hammerLoop
++		}
++	}
++
++	log.Trace("Stopped")
++	return false, 0
++}
++
++func (g *Manager) awaitServer(limit time.Duration) bool {
++	c := make(chan struct{})
++	go func() {
++		g.createServerCond.L.Lock()
++		for {
++			if g.createdServer >= numberOfServersToCreate {
++				g.createServerCond.L.Unlock()
++				close(c)
++				return
++			}
++			select {
++			case <-g.IsShutdown():
++				g.createServerCond.L.Unlock()
++				return
++			default:
++			}
++			g.createServerCond.Wait()
++		}
++	}()
++
++	var tc <-chan time.Time
++	if limit > 0 {
++		tc = time.After(limit)
++	}
++	select {
++	case <-c:
++		return true // completed normally
++	case <-tc:
++		return false // timed out
++	case <-g.IsShutdown():
++		g.createServerCond.Signal()
++		return false
++	}
++}
++
++func (g *Manager) notify(msg systemdNotifyMsg) {
++	// Windows doesn't use systemd to notify
++}
++
++func KillParent() {
++	// Windows doesn't need to "kill parent" because there is no graceful restart
++}
+diff --git a/modules/graceful/net_unix.go b/modules/graceful/net_unix.go
+index 4027fd7..41cefec 100755
+--- a/modules/graceful/net_unix.go
++++ b/modules/graceful/net_unix.go
+@@ -3,6 +3,8 @@
+ 
+ // This code is heavily inspired by the archived gofacebook/gracenet/net.go handler
+ 
++//go:build !windows
++
+ package graceful
+ 
+ import (
+diff --git a/modules/graceful/net_windows.go b/modules/graceful/net_windows.go
+new file mode 100644
+index 0000000..914c68e
+--- /dev/null
++++ b/modules/graceful/net_windows.go
+@@ -0,0 +1,39 @@
++// Copyright 2019 The Gitea Authors. All rights reserved.
++// SPDX-License-Identifier: MIT
++
++// This code is heavily inspired by the archived gofacebook/gracenet/net.go handler
++
++//go:build windows
++
++package graceful
++
++import (
++	"fmt"
++	"net"
++	"os"
++
++	"forgejo.org/modules/util"
++)
++
++// DefaultGetListener obtains a listener for the local network address.
++// On Windows this is basically just a shim around net.Listen, except that AF_UNIX
++// sockets may leave a socket file behind after an unclean shutdown and need to be
++// removed before they can be bound again.
++func DefaultGetListener(network, address string) (net.Listener, error) {
++	// Add a deferral to say that we've tried to grab a listener
++	defer GetManager().InformCleanup()
++
++	if network == "unix" || network == "unixpacket" {
++		if err := util.Remove(address); err != nil && !os.IsNotExist(err) {
++			return nil, fmt.Errorf("failed to remove unix socket %s: %w", address, err)
++		}
++		l, err := net.ListenUnix(network, &net.UnixAddr{Name: address, Net: network})
++		if err != nil {
++			return nil, err
++		}
++		l.SetUnlinkOnClose(true)
++		return l, nil
++	}
++
++	return net.Listen(network, address)
++}
+diff --git a/modules/graceful/restart_unix.go b/modules/graceful/restart_unix.go
+index a0f3147..98d5c5c 100755
+--- a/modules/graceful/restart_unix.go
++++ b/modules/graceful/restart_unix.go
+@@ -3,6 +3,8 @@
+ 
+ // This code is heavily inspired by the archived gofacebook/gracenet/net.go handler
+ 
++//go:build !windows
++
+ package graceful
+ 
+ import (
+diff --git a/modules/log/color_console_other.go b/modules/log/color_console_other.go
+index 7505dee..5d83ef0 100755
+--- a/modules/log/color_console_other.go
++++ b/modules/log/color_console_other.go
+@@ -1,6 +1,8 @@
+ // Copyright 2022 The Gitea Authors. All rights reserved.
+ // SPDX-License-Identifier: MIT
+ 
++//go:build !windows
++
+ package log
+ 
+ import (
+diff --git a/modules/log/color_console_windows.go b/modules/log/color_console_windows.go
+new file mode 100644
+index 0000000..d809fca
+--- /dev/null
++++ b/modules/log/color_console_windows.go
+@@ -0,0 +1,44 @@
++// Copyright 2019 The Gitea Authors. All rights reserved.
++// SPDX-License-Identifier: MIT
++
++//go:build windows
++
++package log
++
++import (
++	"os"
++
++	"github.com/mattn/go-isatty"
++	"golang.org/x/sys/windows"
++)
++
++func enableVTMode(console windows.Handle) bool {
++	mode := uint32(0)
++	err := windows.GetConsoleMode(console, &mode)
++	if err != nil {
++		return false
++	}
++
++	// EnableVirtualTerminalProcessing is the console mode to allow ANSI code
++	// interpretation on the console. See:
++	// https://docs.microsoft.com/en-us/windows/console/setconsolemode
++	// It only works on Windows 10. Earlier terminals will fail with an err which we will
++	// handle to say don't color
++	mode |= windows.ENABLE_VIRTUAL_TERMINAL_PROCESSING
++	err = windows.SetConsoleMode(console, mode)
++	return err == nil
++}
++
++func init() {
++	if isatty.IsTerminal(os.Stdout.Fd()) {
++		CanColorStdout = enableVTMode(windows.Stdout)
++	} else {
++		CanColorStdout = isatty.IsCygwinTerminal(os.Stdout.Fd())
++	}
++
++	if isatty.IsTerminal(os.Stderr.Fd()) {
++		CanColorStderr = enableVTMode(windows.Stderr)
++	} else {
++		CanColorStderr = isatty.IsCygwinTerminal(os.Stderr.Fd())
++	}
++}
+diff --git a/modules/process/graceful_cancel.go b/modules/process/graceful_cancel.go
+index d2123af..8329fab 100755
+--- a/modules/process/graceful_cancel.go
++++ b/modules/process/graceful_cancel.go
+@@ -1,6 +1,8 @@
+ // Copyright 2026 The Forgejo Authors. All rights reserved.
+ // SPDX-License-Identifier: GPLv3-or-later
+ 
++//go:build !windows
++
+ package process
+ 
+ import (
+diff --git a/modules/process/graceful_cancel_unix.go b/modules/process/graceful_cancel_unix.go
+index d1c55ad..c7f5e87 100755
+--- a/modules/process/graceful_cancel_unix.go
++++ b/modules/process/graceful_cancel_unix.go
+@@ -2,7 +2,7 @@
+ // SPDX-License-Identifier: GPLv3-or-later
+ 
+ // By default _unix is built on Linux as well, but we have a _linux specialization using pidfd.
+-//go:build !linux
++//go:build !windows && !linux
+ 
+ package process
+ 
+diff --git a/modules/process/manager_test.go b/modules/process/manager_test.go
+index f9f3f79..5f58e36 100755
+--- a/modules/process/manager_test.go
++++ b/modules/process/manager_test.go
+@@ -1,6 +1,8 @@
+ // Copyright 2020 The Gitea Authors. All rights reserved.
+ // SPDX-License-Identifier: MIT
+ 
++//go:build !windows
++
+ package process
+ 
+ import (
+diff --git a/modules/process/manager_unix.go b/modules/process/manager_unix.go
+index d00ba9f..411c06c 100755
+--- a/modules/process/manager_unix.go
++++ b/modules/process/manager_unix.go
+@@ -1,6 +1,8 @@
+ // Copyright 2026 The Forgejo Authors. All rights reserved.
+ // SPDX-License-Identifier: GPLv3-or-later
+ 
++//go:build !windows
++
+ package process
+ 
+ import (
+diff --git a/modules/process/manager_windows.go b/modules/process/manager_windows.go
+new file mode 100644
+index 0000000..b602b02
+--- /dev/null
++++ b/modules/process/manager_windows.go
+@@ -0,0 +1,60 @@
++// Copyright 2026 The Forgejo Authors. All rights reserved.
++// SPDX-License-Identifier: GPLv3-or-later
++
++//go:build windows
++
++package process
++
++import (
++	"context"
++	"errors"
++	"os"
++	"os/exec"
++	"syscall"
++)
++
++// Configures an [exec.Cmd] so that its Cancel function terminates the process when the command's context is
++// cancelled or deadline-exceeded.
++//
++// Windows has no SIGTERM/SIGKILL distinction and no process groups, so there is no graceful shutdown: the direct
++// child process is terminated with TerminateProcess via [os.Process.Kill]. Note that `SysProcAttr` and `Cancel` on
++// the provided command are overwritten, and the command's `WaitDelay` will no longer have an impact.
++func SetupCancellableCommand(cmd *exec.Cmd) {
++	// Go will invoke `Cancel` when the command's context is cancelled or deadline-exceeded.
++	cmd.Cancel = func() error {
++		if cmd.Process == nil {
++			return nil
++		}
++		err := cmd.Process.Kill()
++		if errors.Is(err, os.ErrProcessDone) {
++			// Process already exited on its own; nothing to cancel.
++			return nil
++		}
++		return err
++	}
++}
++
++// Check if an error from running a command is either context cancellation, or a process exit which appears to be caused
++// by context cancellation which would be triggered by SetupCancellableCommand.
++func IsErrCancellableCommandCancellation(err error) bool {
++	if err == nil {
++		return false
++	}
++
++	if errors.Is(err, context.Canceled) {
++		return true
++	}
++
++	// SetupCancellableCommand terminates the process with TerminateProcess on cancellation. Windows reports that as a
++	// non-zero exit status (typically 1) rather than a signal, so treat a killed ExitError as a cancellation too.
++	var exitError *exec.ExitError
++	if errors.As(err, &exitError) {
++		if waitStatus, hasWaitStatus := exitError.Sys().(syscall.WaitStatus); hasWaitStatus {
++			if waitStatus.ExitStatus() == 1 {
++				return true
++			}
++		}
++	}
++
++	return false
++}
+diff --git a/modules/util/file_unix.go b/modules/util/file_unix.go
+index b722eee..79a29c8 100755
+--- a/modules/util/file_unix.go
++++ b/modules/util/file_unix.go
+@@ -1,6 +1,8 @@
+ // Copyright 2022 The Gitea Authors. All rights reserved.
+ // SPDX-License-Identifier: MIT
+ 
++//go:build !windows
++
+ package util
+ 
+ import (
+diff --git a/modules/util/file_unix_test.go b/modules/util/file_unix_test.go
+index 228c64f..d60082a 100755
+--- a/modules/util/file_unix_test.go
++++ b/modules/util/file_unix_test.go
+@@ -1,6 +1,8 @@
+ // Copyright 2022 The Gitea Authors. All rights reserved.
+ // SPDX-License-Identifier: MIT
+ 
++//go:build !windows
++
+ package util
+ 
+ import (
+diff --git a/modules/util/file_windows.go b/modules/util/file_windows.go
+new file mode 100644
+index 0000000..77a33d3
+--- /dev/null
++++ b/modules/util/file_windows.go
+@@ -0,0 +1,15 @@
++// Copyright 2022 The Gitea Authors. All rights reserved.
++// SPDX-License-Identifier: MIT
++
++//go:build windows
++
++package util
++
++import (
++	"os"
++)
++
++func ApplyUmask(f string, newMode os.FileMode) error {
++	// do nothing for Windows, because Windows doesn't use umask
++	return nil
++}
+diff --git a/modules/util/path.go b/modules/util/path.go
+index 3ef3925..64b2f91 100755
+--- a/modules/util/path.go
++++ b/modules/util/path.go
+@@ -10,6 +10,7 @@ import (
+ 	"os"
+ 	"path"
+ 	"path/filepath"
++	"runtime"
+ 	"strings"
+ )
+ 
+@@ -224,7 +225,17 @@ func HomeDir() (home string, err error) {
+ 	// TODO: some users run Gitea with mismatched uid  and "HOME=xxx" (they set HOME=xxx by environment manually)
+ 	// TODO: when running gitea as a sub command inside git, the HOME directory is not the user's home directory
+ 	// so at the moment we can not use `user.Current().HomeDir`
+-	home = os.Getenv("HOME")
++	if runtime.GOOS == "windows" {
++		home = os.Getenv("USERPROFILE")
++		if home == "" {
++			home = os.Getenv("HOMEDRIVE") + os.Getenv("HOMEPATH")
++		}
++		if home == "" {
++			home = os.Getenv("HOME")
++		}
++	} else {
++		home = os.Getenv("HOME")
++	}
+ 
+ 	if home == "" {
+ 		return "", errors.New("cannot get home directory")
+diff --git a/routers/private/manager_unix.go b/routers/private/manager_unix.go
+index c831b44..5ae82d7 100755
+--- a/routers/private/manager_unix.go
++++ b/routers/private/manager_unix.go
+@@ -1,6 +1,8 @@
+ // Copyright 2020 The Gitea Authors. All rights reserved.
+ // SPDX-License-Identifier: MIT
+ 
++//go:build !windows
++
+ package private
+ 
+ import (
+diff --git a/routers/private/manager_windows.go b/routers/private/manager_windows.go
+new file mode 100644
+index 0000000..3535d19
+--- /dev/null
++++ b/routers/private/manager_windows.go
+@@ -0,0 +1,27 @@
++// Copyright 2020 The Gitea Authors. All rights reserved.
++// SPDX-License-Identifier: MIT
++
++//go:build windows
++
++package private
++
++import (
++	"net/http"
++
++	"forgejo.org/modules/graceful"
++	"forgejo.org/modules/private"
++	"forgejo.org/services/context"
++)
++
++// Restart is not implemented for Windows based servers as they can't fork
++func Restart(ctx *context.PrivateContext) {
++	ctx.JSON(http.StatusNotImplemented, private.Response{
++		UserMsg: "windows servers cannot be gracefully restarted - shutdown and restart manually",
++	})
++}
++
++// Shutdown causes the server to perform a graceful shutdown
++func Shutdown(ctx *context.PrivateContext) {
++	graceful.GetManager().DoGracefulShutdown()
++	ctx.PlainText(http.StatusOK, "success")
++}
+-- 
+2.39.5
+

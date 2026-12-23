@@ -1,0 +1,21 @@
+ cmd/web.go                              |   3 +-
+ main_timezones.go                       |  13 +++
+ modules/graceful/manager_unix.go        |   2 +
+ modules/graceful/manager_windows.go     | 190 ++++++++++++++++++++++++++++++++
+ modules/graceful/net_unix.go            |   2 +
+ modules/graceful/net_windows.go         |  39 +++++++
+ modules/graceful/restart_unix.go        |   2 +
+ modules/log/color_console_other.go      |   2 +
+ modules/log/color_console_windows.go    |  44 ++++++++
+ modules/process/graceful_cancel.go      |   2 +
+ modules/process/graceful_cancel_unix.go |   2 +-
+ modules/process/manager_test.go         |   2 +
+ modules/process/manager_unix.go         |   2 +
+ modules/process/manager_windows.go      |  60 ++++++++++
+ modules/util/file_unix.go               |   2 +
+ modules/util/file_unix_test.go          |   2 +
+ modules/util/file_windows.go            |  15 +++
+ modules/util/path.go                    |  13 ++-
+ routers/private/manager_unix.go         |   2 +
+ routers/private/manager_windows.go      |  27 +++++
+ 20 files changed, 422 insertions(+), 4 deletions(-)

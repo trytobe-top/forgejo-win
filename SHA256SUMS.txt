@@ -1,0 +1,2 @@
+83797b660f41d75a17ba263cd1b1bca79eb531496037a756cd6713dd36bfe8da  forgejo-windows-amd64.exe  (121507328 bytes)
+1650b9993bdcf6bacce7da0209ee7aa41472017c4ea4da6d1261645cec7b6ecd  forgejo-runner-windows-amd64.exe  (22988288 bytes)
